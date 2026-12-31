@@ -4,6 +4,7 @@ import threading
 import queue
 import re
 from .live_text import read_translation, sentence_ends, two_line_overflow
+from .cleanup import UNTRANSLATED, clean, japanese_words, presentable, show_kana
 from .quality import isolated_outro, safe_partial, unsupported_outro, added_ellipsis
 from .translation import TranslationError
 from .auth import AuthError
@@ -421,6 +422,9 @@ class LivePipeline:
     def _stream(self, part, prefix, raw):
         ja, ko = prefix
         text, _ = read_translation(raw, part.source[len(ja):], streaming=True)
+        if not presentable(part.source[len(ja):], text):
+            return  # Wait for the whole answer instead of flashing remarks.
+        text = show_kana(text)
         if ko and text.strip():
             text = ko + " " + text.lstrip()
         if not text or not safe_partial(part.source, text) or added_ellipsis(part.source, text):
@@ -483,30 +487,50 @@ class LivePipeline:
                 if (draft is None or draft.revision >= part.revision or not raw or
                         (draft.visible and draft.visible["revision"] > part.revision)):
                     continue
+                original = raw
+                raw, problem = clean(part.source[len(ja):], raw)
+                if problem:
+                    record("cleanup", uid=part.utterance, revision=part.revision, final=part.final,
+                           reason=problem, speech={"ja": part.source, "ko": original})
+                if not raw and not part.final:
+                    continue  # The next revision replaces this draft anyway.
                 text, boundaries = read_translation(raw, part.source[len(ja):], allow_clause=part.long_turn)
-                if ja:
+                if ja and raw:
                     if not text.strip():
                         continue
                     boundaries = [(len(ja), len(ko))] + [
                         (len(ja)+j, len(ko)+1+k) for j, k in boundaries]
                     text = ko + " " + text
                     raw = ko + " " + raw
-                if not unsupported_outro(part.source, text):
+                elif ja and not problem:
+                    raw = text = ko  # Nothing but a drawn-out sound followed.
+                outro = unsupported_outro(part.source, text)
+                if not outro and not (part.final and problem):
                     self._publish(lane, part, draft, raw, text, boundaries, began, cached)
                     continue
             if not part.final:
                 continue
-            # Correct a suspected invented sign-off on the original connection.
+            # Kanji left in an otherwise good translation still beats no subtitle.
+            usable = (raw, text, boundaries) if problem == UNTRANSLATED and not outro else None
+            # Correct remarks, untranslated words or a suspected invented sign-off on the original connection.
+            content = {"phase":"translate", "current":part.source, "utterance_id":part.utterance, "final":True}
+            if problem == UNTRANSLATED:
+                content["left_in_japanese"] = japanese_words(original)
             raw = lane.request(
-                "Translate the complete Japanese input into Korean only. No ellipses, omissions, or invented sign-off.",
-                {"phase":"translate", "current":part.source, "utterance_id":part.utterance, "final":True},
-                self.settings["model"], lambda _:None, self.stop_event)
-            if not raw or self.stop_event.is_set():
+                "Translate the complete Japanese input into Korean only. No ellipses, omissions, or invented sign-off. "
+                "The words in left_in_japanese were wrongly left untranslated: give their Korean meaning, or their "
+                "sound in Hangul if they are names. Use no Japanese or Chinese characters at all. "
+                "Reply with the subtitle text alone: no remarks, quotes of the input or line breaks.",
+                content, self.settings["model"], lambda _:None, self.stop_event)
+            if self.stop_event.is_set():
                 continue
+            raw, _ = clean(part.source, raw or "")
             text, boundaries = read_translation(raw, part.source)
+            if usable and (not text.strip() or unsupported_outro(part.source, text)):
+                raw, text, boundaries = usable
             with self.publication:
-                if unsupported_outro(part.source, text):
-                    self.emit("context_status", "번역 누락이 의심되어 해당 구간을 미확정으로 남겼습니다.")
+                if not text.strip() or unsupported_outro(part.source, text):
+                    self.emit("context_status", "번역이 올바르지 않아 해당 구간을 미확정으로 남겼습니다.")
                 elif part.utterance not in self.sealed:
                     self._publish(lane, part, draft, raw, text, boundaries, began, False)
 

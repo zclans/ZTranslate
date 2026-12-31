@@ -4,21 +4,21 @@ import ctypes
 import os
 import queue
 import threading
+import time
 import tkinter as tk
-import webbrowser
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 from .audio import list_devices
 from .auth import AuthError, ChatGPTAccount
-from .captions import Captions, to_srt
+from .captions import Captions, DisplayPacer, to_srt
 from .pipeline import LivePipeline
 from .recognition import Recognizer
 from .storage import ROOT, RUNTIME, atomic_json, read_json
 from .diagnostics import record
 from .translation import TranslationError, Translator, choose_lightweight, preferred_model, DEFAULT_MODEL
-from .context import research
 from .conversation import ParallelConversation
+from .startup import StartDialog, prepare_together
 from . import claude
 from . import theme
 from .live_text import CaptionLayout, ReadingLines, changed_span
@@ -55,9 +55,13 @@ class Overlay(tk.Toplevel):
         self.on_change = on_change
         self._offset = 0
         self._overflow = 0
+        self._total = 0
         self._items = {}
-        self._snapshot = ()
+        self._wrapped = {}
+        self._snapshot = ((), "")
         self._captions = None
+        self._pacer = DisplayPacer()
+        self._pace_job = None
         self.inactive_status = None
         self.opacity = min(10, max(1, int(opacity*10 + .5))) / 10
         self.attributes("-alpha", self.opacity)
@@ -112,8 +116,9 @@ class Overlay(tk.Toplevel):
         self.viewport = tk.Canvas(self, bg=theme.CAPTION_BG, highlightthickness=0, bd=0,
                                   width=1, height=1)
         self.viewport.pack(fill="both", expand=True, pady=(0, 5))
+        self._add_text_layer()
         self._set_fonts(font_size, width-28)
-        for widget in (bar, self.tag, self.viewport):
+        for widget in (bar, self.tag, self.viewport, self.text):
             widget.bind("<ButtonPress-1>", self._press)
             widget.bind("<B1-Motion>", self._drag)
             widget.bind("<MouseWheel>", self._wheel)
@@ -121,6 +126,48 @@ class Overlay(tk.Toplevel):
         self.bind("<Escape>", lambda _: self.withdraw())
         self.bind("<Configure>", self._geometry_changed)
         self.viewport.bind("<Configure>", self._resize)
+
+    def _add_text_layer(self):
+        """Draw captions in their own window, so opacity fades only the background.
+
+        Everything but the glyphs is transparent there, including to the mouse.
+        """
+        self.text_layer = tk.Toplevel(self, bg=theme.CAPTION_BG)
+        self.text_layer.withdraw()
+        self.text_layer.overrideredirect(True)
+        self.text_layer.attributes("-topmost", True, "-transparentcolor", theme.CAPTION_BG)
+        self.text = tk.Canvas(self.text_layer, bg=theme.CAPTION_BG, highlightthickness=0, bd=0)
+        self.text.pack(fill="both", expand=True)
+
+    def _place_text(self, x=None, y=None):
+        """Keep the text exactly over the viewport of the popup at (x, y)."""
+        view = self.viewport
+        x = view.winfo_rootx() if x is None else x + view.winfo_rootx() - self.winfo_rootx()
+        y = view.winfo_rooty() if y is None else y + view.winfo_rooty() - self.winfo_rooty()
+        self.text_layer.geometry(f"{view.winfo_width()}x{view.winfo_height()}+{x}+{y}")
+
+    def deiconify(self):
+        super().deiconify()
+        self.update_idletasks()
+        self._place_text()
+        self.text_layer.deiconify()
+        self._own_text()
+        self.text_layer.lift()
+
+    def _own_text(self):
+        # An owned window stays above its owner, even after the popup is clicked.
+        if os.name == "nt":
+            from ctypes import wintypes as wt
+            api = ctypes.windll.user32
+            api.GetAncestor.restype = wt.HWND
+            api.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_void_p]
+            api.SetWindowLongPtrW.restype = ctypes.c_void_p
+            text, popup = (api.GetAncestor(wt.HWND(w.winfo_id()), 2) for w in (self.text_layer, self))
+            api.SetWindowLongPtrW(text, -8, popup)
+
+    def lift(self, *args):
+        super().lift(*args)
+        self.text_layer.lift()
 
     def _arrange_controls(self, event):
         needed = self.options.winfo_reqwidth() + self.close_button.winfo_reqwidth() + 6
@@ -163,6 +210,8 @@ class Overlay(tk.Toplevel):
         return max(left, min(x, right-w)), max(top, min(y, bottom-h)), w, h
 
     def _geometry_changed(self, event):
+        if event.widget is self:
+            self._place_text()
         if event.widget is self and self.bounds_path and self.winfo_ismapped():
             if self._save_job is not None:
                 self.after_cancel(self._save_job)
@@ -185,6 +234,8 @@ class Overlay(tk.Toplevel):
     def withdraw(self):
         if getattr(self, "bounds_path", None):
             self.save_bounds()
+        if hasattr(self, "text_layer"):
+            self.text_layer.withdraw()
         return super().withdraw()
 
     def preferences(self):
@@ -220,7 +271,9 @@ class Overlay(tk.Toplevel):
         self.layout = CaptionLayout(self._ko_font, width)
         self._korean = ReadingLines(self._ko_font.measure)
         self._japanese = ReadingLines(self._ja_font.measure)
+        self._wrapped = {}
         self._pitch = max(f.metrics("linespace") for f in (self._ko_font, self._ja_font)) + 4
+        self._gap = round(self._pitch*.4)  # between captions
 
     def _wheel(self, event):
         steps = (1 if event.delta > 0 else -1) * max(1, abs(event.delta)//120)
@@ -230,44 +283,71 @@ class Overlay(tk.Toplevel):
 
     def _resize(self, event):
         self.layout.width = max(1, event.width-28)
+        self._place_text()
         self._schedule_layout()
 
     def _schedule_layout(self):
         if self._layout_job is None:
             self._layout_job = self.after_idle(self._fit_content)
 
+    def _lines(self):
+        """Every line to show as (text, font, color, starts a caption)."""
+        rows, source = self._snapshot
+        width, wrapped, lines = self.layout.width, {}, []
+        for uid, korean in rows:
+            cached = self._wrapped.get(uid)
+            if not cached or cached[:2] != (korean, width):
+                cached = korean, width, tuple(self._korean.wrap(korean, width))
+            wrapped[uid] = cached
+            color = theme.CAPTION_TEXT if uid == rows[-1][0] else theme.CAPTION_PREVIOUS
+            lines.extend((text, self._ko_font, color, i == 0) for i, text in enumerate(cached[2]))
+        self._wrapped = wrapped
+        lines.extend((text, self._ja_font, theme.CAPTION_TEXT, False)
+                     for text in self._japanese.wrap(source, width))
+        return lines
+
     def _fit_content(self):
         self._layout_job = None
-        canvas = self.viewport
-        height = canvas.winfo_height()
+        canvas = self.text
+        height = self.viewport.winfo_height()
         if height < 2:
             return
-        korean, japanese = self._snapshot or ("", "")
-        ko = self._korean.wrap(korean, self.layout.width)
-        ja = self._japanese.wrap(japanese, self.layout.width)
-        capacity = max(1, (height-12)//self._pitch)
-        total = len(ko)+len(ja)
-        overflow = max(0, total-capacity)
+        lines = self._lines()
+        total, room = len(lines), height-12
+
+        def step(i):
+            """Distance from line i up to the line above it."""
+            return self._pitch + (self._gap if lines[i][3] else 0)
+
+        # Lines that fit when scrolled to the very top bound the scrolling.
+        fit, used = min(1, total), self._pitch
+        while fit < total and used + step(fit) <= room:
+            used += step(fit)
+            fit += 1
+        overflow = total-fit
         if self._offset:
             # Keep the reader's distance from the top while inspecting older lines.
-            self._offset = min(overflow, max(0, self._offset + overflow - self._overflow))
-        self._overflow = overflow
-        # Use whole lines, not a fixed number of subtitle records. Keep canvas
-        # objects for unchanged lines; manual scrolling pins the first visible line.
-        first = overflow - self._offset
-        end = min(first + capacity, total)
-        for i in self._items.keys() - set(range(first, end)):
+            self._offset = min(overflow, max(0, self._offset + total - self._total))
+        self._overflow, self._total = overflow, total
+        # Whole lines only, upward from the newest (or scrolled-to) one. Keep
+        # canvas objects for unchanged lines.
+        placed, y, i = {}, height-8, total-self._offset-1
+        while i >= 0:
+            placed[i] = y
+            y -= step(i)
+            i -= 1
+            if y - self._pitch < height-8-room:
+                break
+        for i in self._items.keys() - placed.keys():
             canvas.delete(self._items.pop(i)[0])
-        for i in range(first, end):
-            text, font = (ko[i], self._ko_font) if i < len(ko) else (ja[i-len(ko)], self._ja_font)
-            y = height - 8 - (end-1-i)*self._pitch
+        for i, y in placed.items():
+            text, font, color, _ = lines[i]
             item, previous = self._items.get(i, (None, None))
+            spec = (text, str(font), color, y)
             if item is None:
-                item = canvas.create_text(14, y, anchor="sw", fill=theme.CAPTION_TEXT)
-            spec = (text, str(font), y)
+                item = canvas.create_text(14, y, anchor="sw")
             if previous != spec:
-                if not previous or previous[:2] != spec[:2]:
-                    canvas.itemconfigure(item, text=text, font=font)
+                canvas.itemconfigure(item, text=text, font=font, fill=color)
                 canvas.coords(item, 14, y)
                 self._items[i] = (item, spec)
 
@@ -281,6 +361,7 @@ class Overlay(tk.Toplevel):
         dx, dy = event.x_root-mx, event.y_root-my
         if not edge:
             self.geometry(f"+{x+dx}+{y+dy}")
+            self._place_text(x+dx, y+dy)
             return
         w = max(self.MIN_WIDTH, width + (dx if "e" in edge else -dx if "w" in edge else 0))
         h = max(self.MIN_HEIGHT, height + (dy if "s" in edge else -dy if "n" in edge else 0))
@@ -291,21 +372,30 @@ class Overlay(tk.Toplevel):
         self.geometry(f"{w}x{h}+{x}+{y}")
 
     def render(self, captions):
+        if self._pace_job is not None:
+            self.after_cancel(self._pace_job)
+            self._pace_job = None
         if captions is not self._captions:
             self._offset = 0
+            self._pacer = DisplayPacer()
         self._captions = captions
-        rows = captions.display_rows()
-        current = rows[-1] if rows else None
-        newest = captions.current()
+        current, newest = captions.display_current(), captions.current()
         waiting = newest is not None and (not current or newest.utterance > current.utterance)
         status = self.inactive_status or ("번역 중입니다." if waiting else "일본어 → 한국어")
         if self.tag.cget("text") != status:
             self.tag.configure(text=status)
-        source = (current.translated_source or current.source) if current and self.show_source else ""
-        snapshot = (" ".join(row.korean.strip() for row in rows), source)
+        rows, wait = self._pacer.rows(captions, time.monotonic())
+        if wait is not None:
+            # Speech may stop before the held wording is due. Show it regardless.
+            self._pace_job = self.after(max(1, round(wait*1000)), self._show_held)
+        snapshot = (tuple(row[:2] for row in rows), rows[-1][2] if rows and self.show_source else "")
         if snapshot != self._snapshot:
             self._snapshot = snapshot
             self._schedule_layout()
+
+    def _show_held(self):
+        self._pace_job = None
+        self.render(self._captions)
 
     def appearance(self, size, show_source, opacity):
         self.show_source = show_source
@@ -333,11 +423,7 @@ class App(tk.Tk):
         self.settings = read_json(RUNTIME / "settings.json", {})
         self.settings.pop("interval", None)
         self.settings["model"] = preferred_model(self.settings.get("model"))
-        self.reference = read_json(RUNTIME / "reference.json", {})
-        self.brief_window = None
-        self.research_button = None
-        self.research_cancel = threading.Event()
-        self.research_active = False
+        self.start_dialog = None
         self.work_generation = 0
         self.work_local = threading.local()
         self.events = queue.Queue()
@@ -351,13 +437,11 @@ class App(tk.Tk):
         self.busy = False
         self.closed = False
         self.cancel_login = threading.Event()
-        self.models = [claude.CHOICE]
+        self.models = list(claude.CHOICES)
         self.devices = []
         self.session = 0
         self.style_setup()
         self.create_widgets()
-        if self.reference.get("notes"):
-            self.context_var.set("참고 자료가 적용되었습니다.")
         self.overlay = Overlay(self, int(self.settings.get("font", 16)), self.settings.get("source", True),
                                self.settings.get("opacity", .9), on_change=self._popup_change,
                                bounds_path=RUNTIME / "overlay.json")
@@ -452,9 +536,7 @@ class App(tk.Tk):
         context_card = ttk.Frame(outer, style="Card.TFrame", padding=(8, 4))
         context_card.pack(fill="x", pady=(0, 8))
         self.context_var = tk.StringVar(value="대화 문맥을 유지합니다.")
-        self.brief_btn = ttk.Button(context_card, text="사전 조사", command=self.open_briefing)
-        self.brief_btn.pack(side="right")
-        ttk.Label(context_card, textvariable=self.context_var, style="Card.TLabel", width=1, wraplength=round(310*self.ui_scale)).pack(side="left", fill="x", expand=True)
+        ttk.Label(context_card, textvariable=self.context_var, style="Card.TLabel", width=1, wraplength=round(430*self.ui_scale)).pack(side="left", fill="x", expand=True)
         actions = ttk.Frame(outer)
         actions.pack(fill="x", pady=(0, 6))
         self.start_btn = ttk.Button(actions, text="번역 시작", width=9, style="Accent.TButton", command=self.start)
@@ -495,7 +577,7 @@ class App(tk.Tk):
             self.status_label.configure(foreground=MUTED)
         running = bool(self.pipeline and self.pipeline.alive())
         for widget in (self.login_btn, self.add_btn, self.logout_btn, self.devices_btn,
-                       self.models_btn, self.prepare_btn, self.start_btn, self.brief_btn):
+                       self.models_btn, self.prepare_btn, self.start_btn):
             widget.configure(state="disabled" if value or running else "normal")
         for widget in (self.account_box, self.device_box, self.model_box, self.whisper_box,
                        self.compute_box):
@@ -570,7 +652,7 @@ class App(tk.Tk):
 
     def show_models(self, chatgpt):
         # Claude uses the Claude Code login, so it stays available without a ChatGPT login.
-        self.models = list(chatgpt) + [claude.CHOICE]
+        self.models = list(chatgpt) + list(claude.CHOICES)
         self.model_box.configure(values=["자동 · Terra 우선"] + [m.get("display_name", m["slug"]) for m in self.models])
         selected = next((i+1 for i, m in enumerate(self.models) if m["slug"] == self.settings.get("model")), 0)
         self.model_box.current(selected)
@@ -596,22 +678,22 @@ class App(tk.Tk):
         index = self.model_box.current()
         if index > 0:
             return self.models[index-1]
-        chatgpt = [m for m in self.models if m is not claude.CHOICE]
+        chatgpt = [m for m in self.models if not claude.is_claude(m["slug"])]
         if not chatgpt:
-            raise TranslationError("ChatGPT로 로그인한 뒤 모델 목록을 새로고침하거나, Claude Haiku 5.5를 선택해 주세요.")
+            raise TranslationError("ChatGPT로 로그인한 뒤 모델 목록을 새로고침하거나, Claude 모델을 선택해 주세요.")
         terra = next((m for m in chatgpt if m["slug"] == DEFAULT_MODEL), None)
         return terra or choose_lightweight(chatgpt)
 
     def recognition_key(self):
         return self.whisper_box.get(), "cuda" if self.compute_box.get().startswith("GPU") else "cpu"
 
-    def get_recognizer(self, key, stop=None):
+    def get_recognizer(self, key, stop=None, status=None):
         existing = self.recognizer
         if self.recognizer_key == key and existing and existing.alive():
             return existing
         if existing:
             existing.cancel()
-        recognizer = Recognizer(key[0], key[1], status=lambda msg: self.emit("status", msg), cancel=stop)
+        recognizer = Recognizer(key[0], key[1], status=status or (lambda msg: self.emit("status", msg)), cancel=stop)
         if stop and stop.is_set():
             recognizer.cancel()
             return None
@@ -633,13 +715,25 @@ class App(tk.Tk):
             if index < 0 or not self.devices:
                 raise TranslationError("소리 입력 장치를 선택해 주세요.")
             settings = dict(device=int(self.devices[index]["index"]), model=model["slug"],
-                            interval=.5, threshold=.004, silence=.65,
-                            reference=dict(self.reference), preferences=self.settings.get("research_prompt", ""))
+                            interval=.5, threshold=.004, silence=.65)
             key = self.recognition_key()
             self.save_settings()
         except (AuthError, TranslationError) as exc:
             self.status_var.set(str(exc))
             return
+        if self.start_dialog and self.start_dialog.winfo_exists():
+            self.start_dialog.lift()
+            return
+        self.start_dialog = StartDialog(self, lambda prompt: self.begin(model, settings, key, prompt),
+                                        self.settings.get("research_prompt", ""), self.ui_scale)
+
+    def begin(self, model, settings, key, prompt):
+        """Prepare the conversation, researching the topic first if there is one, and Whisper together."""
+        settings["preferences"] = prompt
+        if prompt:
+            # Offered again next time. Answering no keeps the earlier topic.
+            self.settings["research_prompt"] = prompt
+            self.save_settings()
         self.cancel_login = threading.Event()
         stop = self.cancel_login
         def notify(message):
@@ -650,11 +744,13 @@ class App(tk.Tk):
         else:
             conversation = ParallelConversation(self.account, model["slug"], notify)
         self.translation_session = conversation
-        def ready(recognizer):
-            if stop.is_set() or recognizer is None or not conversation.ready:
+        def ready(prepared):
+            if stop.is_set() or prepared is None or not conversation.ready:
                 conversation.cancel()
                 self.status_var.set("시작 준비를 취소했습니다.")
                 return
+            note, recognizer = prepared
+            settings["reference"] = note or {}
             self.captions = Captions()
             self.overlay.inactive_status = None
             self.session += 1
@@ -667,30 +763,23 @@ class App(tk.Tk):
             self.show_overlay()
             effort = conversation.sessions[0].translation_effort
             effort = f" · {effort.title()}" if effort else ""
-            self.context_var.set(f"{model['slug']}{effort} · 병렬 2세션")
+            self.context_var.set(f"{model['slug']}{effort} · 병렬 2세션" + (" · 사전 조사 적용" if note else ""))
             self.status_var.set("준비되었습니다.")
         def setup():
-            try:
-                if claude.is_claude(model["slug"]):
-                    claude.check_login()
-                prompt = self.settings.get("research_prompt", "").strip()
-                note = conversation.prepare(prompt, dict(self.reference), stop)
-                if stop.is_set() or not conversation.ready:
-                    conversation.cancel()
-                    return None
-                if note:
-                    self.reference = note
-                    atomic_json(RUNTIME / "reference.json", note)
-                    settings["reference"] = dict(note)
-                return self.get_recognizer(key, stop)
-            except BaseException:
-                conversation.cancel()
-                raise
+            generation = self.work_local.generation
+            def load():
+                # Status and errors of this thread belong to the same start attempt.
+                self.work_local.generation = generation
+                return self.get_recognizer(key, stop, status=lambda _: None)
+            loading = f"Whisper {key[0]} 모델을 준비하고 있습니다."
+            notify(loading)
+            return prepare_together(conversation, load, prompt, stop,
+                                    check=claude.check_login if claude.is_claude(model["slug"]) else lambda: None,
+                                    waiting=lambda: notify(loading))
         self.work(setup, ready)
 
     def stop(self):
         self.cancel_login.set()
-        self.research_cancel.set()
         session, self.translation_session = self.translation_session, None
         if self.pipeline:
             self.pipeline.stop()
@@ -706,20 +795,16 @@ class App(tk.Tk):
             self.recognizer_key = None
         self.session += 1
         self.work_generation += 1
-        self.research_active = False
         self.level["value"] = 0
         self.set_busy(False)
         self.stop_btn.configure(state="disabled")
         self.metrics.set("")
         self.asr_time = self.translation_time = 0.
-        self.context_var.set("참고 자료가 적용되었습니다." if self.reference.get("notes") else "대화 문맥을 유지합니다.")
+        self.context_var.set("대화 문맥을 유지합니다.")
         self.status_var.set("중지하고 있습니다." if self.pipeline else "중지되었습니다.")
         self.overlay.inactive_status = self.status_var.get()
         self.overlay.tag.configure(text=self.overlay.inactive_status)
         self.status_label.configure(foreground=MUTED)
-        if self.brief_window and self.brief_window.winfo_exists():
-            self.research_button.configure(state="normal")
-            self.research_status.set("중지되었습니다.")
 
     def show_overlay(self):
         self.overlay.render(self.captions)
@@ -792,21 +877,11 @@ class App(tk.Tk):
                 if kind == "work_error":
                     self.set_busy(False)
                     self.refresh_accounts()
-                    if self.research_active:
-                        self.research_active = False
-                        if self.brief_window and self.brief_window.winfo_exists():
-                            self.research_button.configure(state="normal")
-                            self.research_status.set(payload)
-                            self.show_research_note(self.staged_reference)
             elif kind == "status":
                 self.status_var.set(payload)
                 self.status_label.configure(foreground=MUTED)
             elif kind == "context_status":
                 self.context_var.set(payload)
-            elif kind == "research_text":
-                if self.brief_window and self.brief_window.winfo_exists():
-                    self.notes_box.delete("1.0", "end")
-                    self.notes_box.insert("1.0", payload)
             elif kind == "level":
                 self.level["value"] = payload
             elif kind == "source":
@@ -878,136 +953,6 @@ class App(tk.Tk):
                     f"음성 인식: {self.recognizer_key or '준비 전'}")
         self.work(check, lambda msg: messagebox.showinfo("환경 진단", msg, parent=self))
 
-    def open_briefing(self):
-        if self.brief_window and self.brief_window.winfo_exists():
-            self.brief_window.lift()
-            return
-        window = tk.Toplevel(self)
-        self.brief_window = window
-        window.title("사전 조사")
-        window.geometry(f"{round(880*self.ui_scale)}x{round(770*self.ui_scale)}")
-        window.minsize(round(700*self.ui_scale), round(600*self.ui_scale))
-        window.configure(bg=BG)
-        frame = ttk.Frame(window, padding=20)
-        frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="조사 프롬프트", font=("맑은 고딕", 17, "bold"), foreground=INK).pack(anchor="w", pady=(0, 10))
-        self.prompt_box = tk.Text(frame, height=5, bg=FIELD, fg=INK, insertbackground=INK, wrap="word", padx=10, pady=10,
-                                   selectbackground=theme.SELECTION, selectforeground=INK, relief="solid",
-                                   borderwidth=1, highlightthickness=1, highlightbackground=theme.BORDER,
-                                   highlightcolor=theme.FOCUS)
-        self.prompt_box.pack(fill="x")
-        self.prompt_box.insert("1.0", self.settings.get("research_prompt", ""))
-        row = ttk.Frame(frame)
-        row.pack(fill="x", pady=10)
-        self.research_button = ttk.Button(row, text="조사 미리보기", style="Accent.TButton", command=self.run_research)
-        self.research_button.pack(side="left", padx=(0, 8))
-        ttk.Button(row, text="조사 중지", command=self.research_cancel.set).pack(side="left", padx=(0, 8))
-        self.research_status = tk.StringVar(value="")
-        ttk.Label(row, textvariable=self.research_status, foreground=MUTED, wraplength=500).pack(side="left")
-        ttk.Label(frame, text="참고 자료").pack(anchor="w", pady=(0, 6))
-        self.notes_box = tk.Text(frame, height=14, bg=CARD, fg=INK, insertbackground=INK, wrap="word", padx=12, pady=12,
-                                selectbackground=theme.SELECTION, selectforeground=INK, relief="solid",
-                                borderwidth=1, highlightthickness=1, highlightbackground=theme.BORDER,
-                                highlightcolor=theme.FOCUS)
-        self.notes_box.pack(fill="both", expand=True)
-        self.notes_box.tag_configure("link", foreground=ACCENT, underline=True)
-        self.links_frame = ttk.Frame(frame)
-        self.links_frame.pack(fill="x", pady=(6, 0))
-        footer = ttk.Frame(frame)
-        footer.pack(fill="x", pady=(12, 0))
-        ttk.Button(footer, text="자료 적용", style="Accent.TButton", command=self.apply_briefing).pack(side="right")
-        ttk.Button(footer, text="프롬프트 저장", command=self.save_prompt).pack(side="right", padx=(0, 8))
-        self.staged_reference = dict(self.reference)
-        self.show_research_note(self.staged_reference)
-        def close_window():
-            self.research_cancel.set()
-            window.destroy()
-        window.protocol("WM_DELETE_WINDOW", close_window)
-
-    def show_research_note(self, note):
-        notes = note.get("notes", "")
-        self.notes_box.delete("1.0", "end")
-        self.notes_box.insert("1.0", notes)
-        for child in self.links_frame.winfo_children():
-            child.destroy()
-        # Both inline annotations and prominently visible source links are clickable.
-        for index, source in enumerate(note.get("sources", [])):
-            url = source["url"]
-            start, end = source.get("start_index"), source.get("end_index")
-            if isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(notes):
-                tag = f"source-{index}"
-                self.notes_box.tag_add(tag, f"1.0+{start}c", f"1.0+{end}c")
-                self.notes_box.tag_configure(tag, foreground=ACCENT, underline=True)
-                self.notes_box.tag_bind(tag, "<Button-1>", lambda _, u=url: webbrowser.open(u))
-            label = ttk.Label(self.links_frame, text=f"출처 {index+1}: {source['title'][:100]} ↗", foreground=ACCENT, cursor="hand2")
-            label.pack(anchor="w")
-            label.bind("<Button-1>", lambda _, u=url: webbrowser.open(u))
-
-    def save_prompt(self):
-        self.settings["research_prompt"] = self.prompt_box.get("1.0", "end-1c").strip()[:6000]
-        self.save_settings()
-        self.research_status.set("저장했습니다.")
-
-    def run_research(self):
-        if self.busy or (self.pipeline and self.pipeline.alive()):
-            return
-        try:
-            model = self.chosen_model()
-        except TranslationError as exc:
-            self.research_status.set(str(exc))
-            return
-        prompt = self.prompt_box.get("1.0", "end-1c").strip()
-        if not prompt:
-            self.research_status.set("먼저 조사할 주제를 입력해 주세요.")
-            return
-        if len(prompt) > 6000:
-            self.research_status.set("조사 프롬프트는 6,000자 이내로 입력해 주세요.")
-            return
-        self.save_prompt()
-        self.research_cancel = threading.Event()
-        stop = self.research_cancel
-        requester = self.translator
-        if claude.is_claude(model["slug"]):
-            requester = self.translation_session = claude.ClaudeSession(None, model["slug"])
-        self.research_active = True
-        self.research_button.configure(state="disabled")
-        self.research_status.set("조사하고 있습니다.")
-        def run():
-            if claude.is_claude(model["slug"]):
-                claude.check_login()
-            return research(requester, prompt, model["slug"], lambda text: self.emit("research_text", text), stop)
-        def done(note):
-            self.research_active = False
-            if not self.brief_window or not self.brief_window.winfo_exists():
-                return
-            self.research_button.configure(state="normal")
-            if note:
-                self.staged_reference = note
-                self.show_research_note(note)
-                self.research_status.set("조사했습니다. 자료를 적용해 주세요.")
-            else:
-                self.research_status.set("조사를 중지했습니다.")
-        self.work(run, done)
-
-    def apply_briefing(self):
-        if self.busy:
-            self.research_status.set("조사가 끝난 후 적용해 주세요.")
-            return
-        self.save_prompt()
-        notes = self.notes_box.get("1.0", "end-1c").strip()
-        if len(notes) > 6000:
-            self.research_status.set("참고 자료는 6,000자 이내로 줄여 주세요.")
-            return
-        original = self.staged_reference.get("notes", "")
-        self.reference = dict(self.staged_reference, notes=notes, prompt=self.settings["research_prompt"])
-        if notes != original:
-            self.reference["edited_by_user"] = True
-            self.reference["sources"] = [dict(source, start_index=None, end_index=None)
-                                          for source in self.reference.get("sources", [])]
-        atomic_json(RUNTIME / "reference.json", self.reference)
-        self.context_var.set("참고 자료가 적용되었습니다." if notes else "대화 문맥을 유지합니다.")
-        self.research_status.set("적용했습니다.")
-
     def save_settings(self):
         index = self.device_box.current()
         settings = dict(whisper=self.whisper_box.get(), compute=self.compute_box.get(),
@@ -1023,7 +968,6 @@ class App(tk.Tk):
         self.overlay.save_bounds()
         self.after_cancel(self.pump_timer)
         self.cancel_login.set()
-        self.research_cancel.set()
         threading.Thread(target=self.translator.cancel, daemon=True).start()
         if self.pipeline:
             self.pipeline.stop()

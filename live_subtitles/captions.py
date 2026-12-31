@@ -67,6 +67,48 @@ class Captions:
         return [self.items[key] for key in sorted(self.items) if self.items[key].final]
 
 
+class DisplayPacer:
+    """Hold back popup drafts briefly, so words are not replaced while being read.
+
+    Confirmed captions, retractions and the caption right after a confirmation
+    appear at once. Only the wording of unconfirmed drafts waits.
+    """
+    INTERVAL = 2.
+    # A long sentence is split by several consecutive events: its confirmed half,
+    # then the rest as a new draft. Never blank out that rest in between.
+    SETTLE = .25
+
+    def __init__(self, interval=INTERVAL):
+        self.interval = interval
+        self.shown = {}
+        self.final = set()
+        self.committed = self.confirmed = float("-inf")
+
+    def rows(self, captions, now):
+        """Return [(utterance, korean, source)] and seconds until held text is due."""
+        items = captions.display_rows()
+        final = {item.utterance for item in items if item.final}
+        if final - self.final:
+            self.confirmed = now
+        self.final = final
+        latest = {item.utterance: (item.korean.strip(), item.translated_source or item.source)
+                  for item in items}
+        waiting = [uid for uid, text in latest.items()
+                   if uid not in final and self.shown.get(uid, ("",))[0] != text[0]]
+        wait = None
+        if waiting:
+            due = self.committed + self.interval - now
+            if due <= 0 or now - self.confirmed <= self.SETTLE:
+                self.committed = now
+                waiting = []
+            else:
+                wait = due
+        held = set(waiting)
+        self.shown = {uid: self.shown[uid] if uid in held else text
+                      for uid, text in latest.items() if uid not in held or uid in self.shown}
+        return [(uid, *self.shown[uid]) for uid in sorted(self.shown)], wait
+
+
 def srt_timestamp(seconds):
     millis = max(0, round(seconds * 1000))
     hours, rem = divmod(millis, 3600000)

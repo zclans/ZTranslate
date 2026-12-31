@@ -1,4 +1,4 @@
-"""Claude Haiku through the installed, unmodified Claude Code and its own subscription login.
+"""Claude models through the installed, unmodified Claude Code and its own subscription login.
 
 The app only starts `claude -p`. It never reads, stores or forwards the login.
 """
@@ -20,9 +20,10 @@ from .storage import RUNTIME
 from .translation import TranslationError
 
 MODEL = "claude-haiku-5-5"
-CHOICE = {"slug": MODEL, "display_name": "Claude Haiku 5.5 (구독)"}
+CHOICES = ({"slug": MODEL, "display_name": "Claude Haiku 5.5 (구독)"},
+           {"slug": "claude-sonnet-5-6", "display_name": "Claude Sonnet 5.6 (구독)"})
 WORKDIR = RUNTIME / "claude"
-EFFORT = "low"
+EFFORT = "medium"
 # A process keeps every draft it has seen. Replace it before that history
 # makes each request slow and heavy on the subscription allowance.
 CONTEXT_TOKENS = 50_000
@@ -78,13 +79,13 @@ def check_login():
 
 class Process:
     """One Claude Code conversation, exchanging JSON lines."""
-    def __init__(self, system, effort, tools=""):
+    def __init__(self, model, system, effort, tools=""):
         WORKDIR.mkdir(parents=True, exist_ok=True)
         # A file avoids command-line length and quoting limits.
         prompt = WORKDIR / f"{'research' if tools else 'translate'}.txt"
         if not prompt.exists() or prompt.read_text(encoding="utf-8") != system:
             prompt.write_text(system, encoding="utf-8")
-        arguments = ["-p", "--model", MODEL, "--effort", effort, "--tools", tools,
+        arguments = ["-p", "--model", model, "--effort", effort, "--tools", tools,
                      "--system-prompt-file", str(prompt), "--setting-sources", "", "--strict-mcp-config",
                      "--disable-slash-commands", "--no-session-persistence", "--input-format", "stream-json",
                      "--output-format", "stream-json", "--include-partial-messages", "--verbose"]
@@ -163,7 +164,7 @@ class ClaudeSession(ConversationSession):
 
     def _spawn(self, *arguments):
         try:
-            process = self.connector(*arguments)
+            process = self.connector(self.model, *arguments)
         except OSError:
             raise TranslationError("Claude Code를 실행하지 못했습니다. 설치 상태를 확인해 주세요.") from None
         with self.guard:
