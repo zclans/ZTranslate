@@ -98,12 +98,16 @@ def recognize_window(engine, window, start, end, previous, final, interim):
     audio = np.pad(window[left:], (3200, 4800))
     shift = .2-left/16000
     check = decode(engine, audio, start+shift, end+shift, previous, False, 3)
+    reliable = (check.text and not check.signoff and check.confidence >= .55
+                and check.voiced >= .12)
     if reason == "signoff":
-        if (compact(text) != compact(check.text) or first.voiced < .55 or
+        if reliable:
+            # The sign-off was invented over real speech, which this pass heard.
+            text = check.text
+        elif (compact(text) != compact(check.text) or first.voiced < .55 or
                 min(first.confidence, check.confidence) < .65):
             text = ""
-    elif (check.text and not check.signoff and check.confidence >= .55
-          and check.voiced >= .12):
+    elif reliable:
         if not text or (len(compact(check.text)) > len(compact(text)) and
                         compact(text) in compact(check.text) and check.confidence >= first.confidence-.1):
             text = check.text
