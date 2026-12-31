@@ -343,7 +343,9 @@ class LivePipeline:
                     if remaining:
                         preview = None
                         tail = split.korean[k:].lstrip()
-                        if tail and remaining.startswith(part.source[j:]):
+                        if tail:
+                            # Keep the rest on screen even if its last words were
+                            # recognized differently since. send() translates it again.
                             preview = (part.source[j:], tail, part.end)
                             split.preview = (part.source[j:], tail)
                         send(remaining, False, until, preview)

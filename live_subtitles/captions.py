@@ -68,45 +68,35 @@ class Captions:
 
 
 class DisplayPacer:
-    """Hold back popup drafts briefly, so words are not replaced while being read.
+    """Hold back changed wording briefly, so words are not replaced while being read.
 
-    Confirmed captions, retractions and the caption right after a confirmation
-    appear at once. Only the wording of unconfirmed drafts waits.
+    New captions, text that only grows, confirmations and retractions appear at
+    once. Holding a growing text would freeze a half-received translation.
     """
-    INTERVAL = 2.
-    # A long sentence is split by several consecutive events: its confirmed half,
-    # then the rest as a new draft. Never blank out that rest in between.
-    SETTLE = .25
+    INTERVAL = 1.
 
     def __init__(self, interval=INTERVAL):
         self.interval = interval
         self.shown = {}
-        self.final = set()
-        self.committed = self.confirmed = float("-inf")
+        self.changed = {}
 
     def rows(self, captions, now):
         """Return [(utterance, korean, source)] and seconds until held text is due."""
-        items = captions.display_rows()
-        final = {item.utterance for item in items if item.final}
-        if final - self.final:
-            self.confirmed = now
-        self.final = final
-        latest = {item.utterance: (item.korean.strip(), item.translated_source or item.source)
-                  for item in items}
-        waiting = [uid for uid, text in latest.items()
-                   if uid not in final and self.shown.get(uid, ("",))[0] != text[0]]
-        wait = None
-        if waiting:
-            due = self.committed + self.interval - now
-            if due <= 0 or now - self.confirmed <= self.SETTLE:
-                self.committed = now
-                waiting = []
-            else:
-                wait = due
-        held = set(waiting)
-        self.shown = {uid: self.shown[uid] if uid in held else text
-                      for uid, text in latest.items() if uid not in held or uid in self.shown}
-        return [(uid, *self.shown[uid]) for uid in sorted(self.shown)], wait
+        shown, changed, waits = {}, {}, []
+        for item in captions.display_rows():
+            uid = item.utterance
+            text = item.korean.strip(), item.translated_source or item.source
+            previous, since = self.shown.get(uid), self.changed.get(uid, now)
+            if previous and not text[0].startswith(previous[0]):
+                due = since + self.interval - now
+                if due > 0 and not item.final:
+                    text = previous
+                    waits.append(due)
+                else:
+                    since = now
+            shown[uid], changed[uid] = text, since
+        self.shown, self.changed = shown, changed
+        return [(uid, *shown[uid]) for uid in sorted(shown)], min(waits, default=None)
 
 
 def srt_timestamp(seconds):

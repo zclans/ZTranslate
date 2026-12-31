@@ -124,8 +124,9 @@ class StartDialog(tk.Toplevel):
         self.topic.bind("<<Modified>>", self._changed)
         row = ttk.Frame(page)
         row.pack(fill="x", pady=(round(12*self.scale), 0))
-        self.hint = tk.StringVar(self)
-        ttk.Label(row, textvariable=self.hint, foreground=theme.ERROR).pack(side="left")
+        # No Tk variable: it could be garbage collected in the thread that prepares Whisper.
+        self.hint = ttk.Label(row, foreground=theme.ERROR)
+        self.hint.pack(side="left")
         ttk.Button(row, text="조사 시작", style="Accent.TButton", command=self.send_topic).pack(side="right")
         ttk.Button(row, text="이전", width=6, command=self.go_back).pack(side="right", padx=(0, 8))
         self.topic.focus_set()
@@ -156,16 +157,16 @@ class StartDialog(tk.Toplevel):
         self.topic.edit_modified(False)
         if self._text():
             self.placeholder.place_forget()
-            self.hint.set("")
+            self.hint.configure(text="")
         else:
             self._show_placeholder()
 
     def send_topic(self):
         topic = self._text().strip()
         if not topic:
-            self.hint.set("주제를 입력해 주세요.")
+            self.hint.configure(text="주제를 입력해 주세요.")
             self.topic.focus_set()
         elif len(topic) > MAX_PROMPT:
-            self.hint.set(f"{MAX_PROMPT:,}자 이내로 입력해 주세요.")
+            self.hint.configure(text=f"{MAX_PROMPT:,}자 이내로 입력해 주세요.")
         else:
             self._finish(topic)
