@@ -129,7 +129,9 @@ class LivePipeline:
         self.stop_event = threading.Event()
         self.stop_lock = threading.Lock()
         self.asr_queue = LatestJobs()
-        self.translation_queue = LatestJobs()
+        # Seconds between confirmed subtitles, for services that allow few requests.
+        self.turn_gap = settings.get("turn_gap", 0.)
+        self.translation_queue = LatestJobs(20 if self.turn_gap else 6)
         self.segments = queue.Queue()
         self.threads = []
         self.failed = False
@@ -265,9 +267,14 @@ class LivePipeline:
         recent = None
         soft_pause = False
         last_update = time.monotonic()
+        last_final = float("-inf")
+
+        def merging():
+            """Too soon for another confirmed subtitle: join the next words instead."""
+            return time.monotonic()-last_final < self.turn_gap
 
         def send(text, final, until, preview=None):
-            nonlocal revision, uid, recent, start
+            nonlocal revision, uid, recent, start, last_final
             if not text.strip() or self.stop_event.is_set():
                 return
             revision += 1
@@ -285,6 +292,7 @@ class LivePipeline:
                 self.translation_queue.put(item)
             recent = item
             if final:
+                last_final = time.monotonic()
                 windows.clear()
                 record("segment", uid=uid, start=start, end=until, speech={"ja":text})
                 start = until
@@ -296,7 +304,8 @@ class LivePipeline:
             try:
                 part, pause = self.segments.get(timeout=.1)
             except queue.Empty:
-                if stable and recent and recent.source == stable and time.monotonic()-last_update > (1.15 if soft_pause else 2.2):
+                if stable and recent and recent.source == stable and not merging() and (
+                        time.monotonic()-last_update > (1.15 if soft_pause else 2.2)):
                     send(stable, True, end)
                     stable = ""
                     soft_pause = False
@@ -353,7 +362,7 @@ class LivePipeline:
                     split.done.set()
                 continue
             last_update = time.monotonic()
-            if soft_pause and stable and (part.start - end > .55 or
+            if soft_pause and stable and not merging() and (part.start - end > .55 or
                     re.match(r"^(?:はい|うん|いいえ|ありがとう|お疲れ|なるほど)", part.source.lstrip())):
                 send(stable, True, end)
                 stable = ""
@@ -379,7 +388,7 @@ class LivePipeline:
             end = part.end
             stable = combined
             windows.append((len(stable), end))
-            soft_pause = pause and joinable_pause(stable, end-start)
+            soft_pause = pause and (merging() or joinable_pause(stable, end-start))
             if pause and not soft_pause:
                 send(stable, True, end)
                 stable = ""
@@ -463,6 +472,8 @@ class LivePipeline:
             part = self.translation_queue.get(self.stop_event)
             if part is None:
                 return
+            if part.source and not part.final and not getattr(lane, "accepts_draft", lambda _: True)(part):
+                continue  # Skip before claiming, so the confirmed text still gets its own request.
             with self.publication:
                 claim = self._claim(lane, part)
             if claim is None:

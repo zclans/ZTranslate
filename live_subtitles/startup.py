@@ -8,6 +8,7 @@ from tkinter import ttk
 from . import theme
 
 QUESTION = "번역 품질 향상을 위해\n사전 조사를 진행하시겠습니까?"
+NO_SEARCH = "Gemini는 웹 검색을 지원하지 않아\n사전 조사를 할 수 없습니다."
 PLACEHOLDER = "번역하려는 주제를 간단히 설명해 주세요."
 MAX_PROMPT = 6000
 
@@ -58,12 +59,13 @@ def prepare_together(conversation, load, prompt, stop, *, check=lambda: None, wa
 class StartDialog(tk.Toplevel):
     """Ask whether to research first. Calls submit("") for no, submit(topic) for yes.
 
+    Without search there is nothing to choose: explain it, and yes starts right away.
     Closing the window cancels the start.
     """
-    def __init__(self, parent, submit, previous="", scale=1.):
+    def __init__(self, parent, submit, previous="", scale=1., search=True):
         super().__init__(parent)
         self.withdraw()
-        self.submit, self.previous, self.scale = submit, previous, scale
+        self.submit, self.previous, self.scale, self.search = submit, previous, scale, search
         self.title("번역 시작")
         self.configure(bg=theme.CANVAS)
         self.resizable(False, False)
@@ -94,14 +96,17 @@ class StartDialog(tk.Toplevel):
 
     def ask(self):
         page = self._new_page()
-        ttk.Label(page, text=QUESTION, font=("맑은 고딕", 12, "bold"), justify="center").pack(
+        ttk.Label(page, text=QUESTION if self.search else NO_SEARCH, font=("맑은 고딕", 12, "bold"), justify="center").pack(
             padx=round(24*self.scale), pady=(0, round(18*self.scale)))
         row = ttk.Frame(page)
         row.pack()
-        self.yes = ttk.Button(row, text="예", width=9, style="Accent.TButton", command=self.write_topic)
-        self.yes.pack(side="left", padx=(0, 8))
+        self.yes = ttk.Button(row, text="예", width=9, style="Accent.TButton",
+                              command=self.write_topic if self.search else lambda: self._finish(""))
+        self.yes.pack(side="left")
+        if not self.search:
+            return
         self.no = ttk.Button(row, text="아니요", width=9, command=lambda: self._finish(""))
-        self.no.pack(side="left")
+        self.no.pack(side="left", padx=(8, 0))
 
     def write_topic(self):
         page = self._new_page()

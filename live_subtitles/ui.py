@@ -19,7 +19,9 @@ from .diagnostics import record
 from .translation import TranslationError, Translator, choose_lightweight, preferred_model, DEFAULT_MODEL
 from .conversation import ParallelConversation
 from .startup import StartDialog, prepare_together
+from .gemini_key import KeyDialog
 from . import claude
+from . import gemini
 from . import theme
 from . import update
 from .live_text import CaptionLayout, ReadingLines, changed_span
@@ -425,6 +427,7 @@ class App(tk.Tk):
         self.settings.pop("interval", None)
         self.settings["model"] = preferred_model(self.settings.get("model"))
         self.start_dialog = None
+        self.key_dialog = None
         self.work_generation = 0
         self.work_local = threading.local()
         self.events = queue.Queue()
@@ -438,7 +441,7 @@ class App(tk.Tk):
         self.busy = False
         self.closed = False
         self.cancel_login = threading.Event()
-        self.models = list(claude.CHOICES)
+        self.models = [*claude.CHOICES, *gemini.CHOICES]
         self.devices = []
         self.session = 0
         self.style_setup()
@@ -530,7 +533,9 @@ class App(tk.Tk):
         self.add_btn = ttk.Button(row, text="계정 추가", width=8, command=lambda: self.login(new=True))
         self.add_btn.pack(side="left", padx=(0, 4))
         self.logout_btn = ttk.Button(row, text="로그아웃", width=8, command=self.logout)
-        self.logout_btn.pack(side="left")
+        self.logout_btn.pack(side="left", padx=(0, 4))
+        self.key_btn = ttk.Button(row, text="Gemini 키", width=9, command=self.edit_gemini_key)
+        self.key_btn.pack(side="left")
         controls = ttk.Frame(outer, style="Card.TFrame", padding=(8, 5))
         controls.pack(fill="x", pady=(0, 6))
         controls.columnconfigure(1, weight=1)
@@ -602,7 +607,7 @@ class App(tk.Tk):
         if value:
             self.status_label.configure(foreground=MUTED)
         running = bool(self.pipeline and self.pipeline.alive())
-        for widget in (self.login_btn, self.add_btn, self.logout_btn, self.devices_btn,
+        for widget in (self.login_btn, self.add_btn, self.logout_btn, self.key_btn, self.devices_btn,
                        self.models_btn, self.prepare_btn, self.start_btn):
             widget.configure(state="disabled" if value or running else "normal")
         for widget in (self.account_box, self.device_box, self.model_box, self.whisper_box,
@@ -677,8 +682,9 @@ class App(tk.Tk):
         self.work(self.account.sign_out, done)
 
     def show_models(self, chatgpt):
-        # Claude uses the Claude Code login, so it stays available without a ChatGPT login.
-        self.models = list(chatgpt) + list(claude.CHOICES)
+        # Claude uses the Claude Code login and Gemini an API key, so both stay available
+        # without a ChatGPT login.
+        self.models = [*chatgpt, *claude.CHOICES, *gemini.CHOICES]
         self.model_box.configure(values=["자동 · Terra 우선"] + [m.get("display_name", m["slug"]) for m in self.models])
         selected = next((i+1 for i, m in enumerate(self.models) if m["slug"] == self.settings.get("model")), 0)
         self.model_box.current(selected)
@@ -689,6 +695,30 @@ class App(tk.Tk):
         self.settings["model"] = self.models[index-1]["slug"] if index > 0 else DEFAULT_MODEL
         if claude.is_claude(self.settings["model"]):
             self.status_var.set("이 PC의 Claude Code 구독 로그인을 사용합니다. 사용 한도는 Claude Code와 공유합니다.")
+        elif gemini.is_gemini(self.settings["model"]):
+            if gemini.load_key():
+                self.status_var.set("등록한 Gemini API 키를 사용합니다. 무료 한도를 아끼려고 자막을 덜 자주 고칩니다.")
+            else:
+                self.status_var.set(gemini.NO_KEY)
+                self.edit_gemini_key()
+
+    def edit_gemini_key(self):
+        if self.key_dialog and self.key_dialog.winfo_exists():
+            self.key_dialog.lift()
+            return
+        chosen = self.settings["model"]
+        model = chosen if gemini.is_gemini(chosen) else gemini.MODEL
+        self.key_dialog = KeyDialog(self, lambda key: gemini.Service(key).check(model),
+                                    lambda: self.gemini_key_saved(model),
+                                    lambda: self.status_var.set("Gemini API 키를 삭제했습니다."), self.ui_scale)
+
+    def gemini_key_saved(self, model):
+        # Someone who has just registered a key wants to use it.
+        self.settings["model"] = model
+        name = self.models[self.show_models([m for m in self.models if not (
+            claude.is_claude(m["slug"]) or gemini.is_gemini(m["slug"]))])-1]["display_name"]
+        self.status_label.configure(foreground=MUTED)
+        self.status_var.set(f"키를 등록하고 {name} 모델을 선택했습니다. '번역 시작'을 누르세요.")
 
     def refresh_models(self):
         def done(models):
@@ -704,9 +734,9 @@ class App(tk.Tk):
         index = self.model_box.current()
         if index > 0:
             return self.models[index-1]
-        chatgpt = [m for m in self.models if not claude.is_claude(m["slug"])]
+        chatgpt = [m for m in self.models if not (claude.is_claude(m["slug"]) or gemini.is_gemini(m["slug"]))]
         if not chatgpt:
-            raise TranslationError("ChatGPT로 로그인한 뒤 모델 목록을 새로고침하거나, Claude 모델을 선택해 주세요.")
+            raise TranslationError("ChatGPT로 로그인한 뒤 모델 목록을 새로고침하거나, Claude 또는 Gemini 모델을 선택해 주세요.")
         terra = next((m for m in chatgpt if m["slug"] == DEFAULT_MODEL), None)
         return terra or choose_lightweight(chatgpt)
 
@@ -742,6 +772,12 @@ class App(tk.Tk):
                 raise TranslationError("소리 입력 장치를 선택해 주세요.")
             settings = dict(device=int(self.devices[index]["index"]), model=model["slug"],
                             interval=.5, threshold=.004, silence=.65)
+            if gemini.is_gemini(model["slug"]):
+                settings["turn_gap"] = gemini.TURN_GAP
+                if not gemini.load_key():
+                    self.status_var.set(gemini.NO_KEY)
+                    self.edit_gemini_key()
+                    return
             key = self.recognition_key()
             self.save_settings()
         except (AuthError, TranslationError) as exc:
@@ -751,7 +787,8 @@ class App(tk.Tk):
             self.start_dialog.lift()
             return
         self.start_dialog = StartDialog(self, lambda prompt: self.begin(model, settings, key, prompt),
-                                        self.settings.get("research_prompt", ""), self.ui_scale)
+                                        self.settings.get("research_prompt", ""), self.ui_scale,
+                                        search=not gemini.is_gemini(model["slug"]))
 
     def begin(self, model, settings, key, prompt):
         """Prepare the conversation, researching the topic first if there is one, and Whisper together."""
@@ -764,9 +801,15 @@ class App(tk.Tk):
         stop = self.cancel_login
         def notify(message):
             self.emit("status", message)
+        check = lambda: None
         if claude.is_claude(model["slug"]):
             conversation = ParallelConversation(None, model["slug"], notify, claude.Process,
                                                 session=claude.ClaudeSession)
+            check = claude.check_login
+        elif gemini.is_gemini(model["slug"]):
+            service = gemini.Service(gemini.load_key())
+            conversation = ParallelConversation(None, model["slug"], notify, service, session=gemini.GeminiSession)
+            check = lambda: service.check(model["slug"])
         else:
             conversation = ParallelConversation(self.account, model["slug"], notify)
         self.translation_session = conversation
@@ -800,7 +843,7 @@ class App(tk.Tk):
             loading = f"Whisper {key[0]} 모델을 준비하고 있습니다."
             notify(loading)
             return prepare_together(conversation, load, prompt, stop,
-                                    check=claude.check_login if claude.is_claude(model["slug"]) else lambda: None,
+                                    check=check,
                                     waiting=lambda: notify(loading))
         self.work(setup, ready)
 
