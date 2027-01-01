@@ -21,6 +21,7 @@ from .conversation import ParallelConversation
 from .startup import StartDialog, prepare_together
 from . import claude
 from . import theme
+from . import update
 from .live_text import CaptionLayout, ReadingLines, changed_span
 from tkinter.font import Font
 
@@ -453,6 +454,31 @@ class App(tk.Tk):
         self.show_models([])
         if profile and profile.get("access_token"):
             self.after(200, self.refresh_models)
+        threading.Thread(target=self.check_update, daemon=True).start()
+
+    def check_update(self):
+        found = update.check()
+        if found:
+            self.emit("update", found)
+
+    def offer_update(self, found):
+        if self.closed:
+            return
+        if self.translation_session or (self.start_dialog and self.start_dialog.winfo_exists()):
+            return  # Translation comes first; the next launch asks again.
+        if self.busy:
+            self.after(500, self.offer_update, found)
+            return
+        update.UpdateDialog(self, found, self.install_update, self.ui_scale)
+
+    def install_update(self):
+        try:
+            update.launch_installer()
+        except OSError:
+            self.status_var.set("업데이트를 시작하지 못했습니다.")
+            self.status_label.configure(foreground=theme.ERROR)
+            return
+        self.close()
 
     def style_setup(self):
         style = ttk.Style(self)
@@ -882,6 +908,9 @@ class App(tk.Tk):
                 self.status_label.configure(foreground=MUTED)
             elif kind == "context_status":
                 self.context_var.set(payload)
+            elif kind == "update":
+                # Not from inside this loop: accepting closes the window.
+                self.after_idle(self.offer_update, payload)
             elif kind == "level":
                 self.level["value"] = payload
             elif kind == "source":
