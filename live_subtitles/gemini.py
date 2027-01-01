@@ -11,18 +11,20 @@ import re
 import threading
 import time
 from collections import deque
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import requests
 
 from .conversation import SESSION_GUIDE, ConversationSession
 from .diagnostics import record
-from .storage import RUNTIME, load_secret, save_secret
+from .storage import RUNTIME, atomic_json, load_secret, read_json, save_secret
 from .translation import TranslationError, sse_data
 
 API = "https://generativelanguage.googleapis.com/v1beta/models/"
 KEY_PAGE = "https://aistudio.google.com/apikey"
 KEY_FILE = RUNTIME / "gemini.dpapi"
+USAGE_FILE = RUNTIME / "gemini_usage.json"
 MODEL = "gemini-3.5-flash-lite"
 CHOICES = ({"slug": MODEL, "display_name": "Gemini 3.5 Flash-Lite (API 키)"},
            {"slug": "gemini-3.1-flash-lite", "display_name": "Gemini 3.1 Flash-Lite (API 키)"})
@@ -32,6 +34,8 @@ ATTEMPTS = 3
 # Google shows free limits only inside AI Studio. Stay below the 10 to 15 requests
 # a minute that projects report for Flash-Lite, and make the daily allowance last.
 PER_MINUTE = 10
+# A key with billing has no free daily stop, and the API does not tell which kind a key is.
+PER_DAY = 500
 DRAFTS_PER_MINUTE = 8
 DRAFT_GAP = 7.
 TURN_GAP = 6.  # seconds between confirmed subtitles, so they alone never exceed PER_MINUTE
@@ -41,6 +45,8 @@ BAD_KEY = "Gemini API 키가 올바르지 않습니다. 키를 다시 확인해 
 OFFLINE = "Gemini에 연결하지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시작해 주세요."
 DAILY = ("오늘 쓸 수 있는 Gemini 요청 한도를 모두 썼습니다. 한도는 한국 시간으로 오후 5시(여름에는 4시)에 "
          "초기화됩니다. 그때까지 다른 모델을 선택해 주세요.")
+CAPPED = (f"요금이 나오지 않도록 이 모델의 번역을 하루 {PER_DAY}회에서 멈췄습니다. 한국 시간으로 오후 5시(여름에는 4시)에 "
+          "초기화됩니다. 더 쓰려면 'Gemini 키' 창에서 제한을 풀거나 다른 모델을 선택해 주세요.")
 LIMITED = "Gemini 요청 한도에 도달해 번역을 중지했습니다. 1분쯤 뒤에 다시 시작하거나 다른 모델을 선택해 주세요."
 
 
@@ -115,6 +121,69 @@ def failure(status, body=None):
     if status in (408, 500, 502, 503, 504):
         return TranslationError("Gemini 서버가 혼잡해 응답하지 않습니다. 잠시 뒤 다시 시작해 주세요.")
     return TranslationError(f"Gemini 요청을 완료하지 못했습니다 ({status}). 다시 시작해 주세요.")
+
+
+def quota_day(now=None):
+    """The current date in US Pacific time, where Google resets the daily allowance."""
+    local = (now or datetime.now(timezone.utc)) - timedelta(hours=8)
+    def sunday(month, nth):
+        first = datetime(local.year, month, 1, tzinfo=timezone.utc)
+        return first + timedelta(days=(6-first.weekday()) % 7 + 7*(nth-1))
+    # Windows has no time zone database for Python, so apply the US daylight saving rule here.
+    if sunday(3, 2) + timedelta(hours=2) <= local < sunday(11, 1) + timedelta(hours=1):
+        local += timedelta(hours=1)
+    return local.date().isoformat()
+
+
+class DailyLimit:
+    """Counts today's requests per model on disk and stops at PER_DAY unless the user lifted it."""
+    lock = threading.Lock()
+    memory = {}  # keeps the limit working when the file cannot be written
+
+    @classmethod
+    def _load(cls):
+        try:
+            data = read_json(USAGE_FILE, {})
+        except (OSError, ValueError):
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        today = quota_day()
+        counts = {}
+        for source in (data, cls.memory.get(USAGE_FILE, {})):
+            saved = source.get("models")
+            if source.get("day") == today and isinstance(saved, dict):
+                for model, count in saved.items():
+                    if isinstance(count, int):
+                        counts[model] = max(count, counts.get(model, 0))
+        return {"day": today, "models": counts, "unlimited": data.get("unlimited") is True}
+
+    @classmethod
+    def unlimited(cls):
+        with cls.lock:
+            return cls._load()["unlimited"]
+
+    @classmethod
+    def set_unlimited(cls, value):
+        with cls.lock:
+            try:
+                atomic_json(USAGE_FILE, cls._load() | {"unlimited": bool(value)})
+            except OSError:
+                raise TranslationError("설정을 저장하지 못했습니다. 앱 폴더에 쓸 수 있는지 확인해 주세요.") from None
+
+    @classmethod
+    def use(cls, model):
+        """Count one request before it is sent, or raise when today's are used up."""
+        with cls.lock:
+            data = cls._load()
+            used = data["models"].get(model, 0)
+            if used >= PER_DAY and not data["unlimited"]:
+                raise TranslationError(CAPPED)
+            data["models"][model] = used + 1
+            cls.memory[USAGE_FILE] = data
+            try:
+                atomic_json(USAGE_FILE, data)
+            except OSError:
+                pass
 
 
 class Budget:
@@ -269,6 +338,7 @@ class GeminiSession(ConversationSession):
                 self._wait(min(wait, .5), stop)
             if stop.is_set() or self.cancelled.is_set():
                 return None, None
+            DailyLimit.use(self.model)
             outcome, value, detail = self._attempt(content, body, stop, on_text, deadline)
             if outcome == "cancelled":
                 return None, None
